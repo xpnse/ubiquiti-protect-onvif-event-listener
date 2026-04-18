@@ -15,14 +15,12 @@
 #include "alarm_notifier.hpp"
 
 #include <curl/curl.h>
-#include <sys/stat.h>
 
 #include <libpq-fe.h>
 
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
-#include <fstream>
 #include <mutex>
 #include <set>
 #include <string>
@@ -281,82 +279,128 @@ size_t AlarmNotifier::write_cb(char* ptr, size_t size, size_t nmemb,
 }
 
 std::string AlarmNotifier::http_get(const std::string& url) {
-  std::string buf;
-  CURL* curl = curl_easy_init();
-  if (!curl) return buf;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    std::string cookie;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      cookie = session_cookie_;
+    }
+    if (cookie.empty() && !login()) return {};
 
-  struct curl_slist* headers = nullptr;
-  headers = curl_slist_append(headers, "Accept: application/json");
-  headers = curl_slist_append(headers, "X-Source: unifi-os");
-  std::string user_hdr = "X-UserId: " + user_id_;
-  headers = curl_slist_append(headers, user_hdr.c_str());
+    std::string buf;
+    CURL* curl = curl_easy_init();
+    if (!curl) return {};
 
-  curl_easy_setopt(curl, CURLOPT_URL,           url.c_str());
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT,        5L);  // NOLINT(runtime/int)
-  curl_easy_setopt(curl, CURLOPT_NOSIGNAL,       1L);  // NOLINT(runtime/int)
-  curl_easy_setopt(curl, CURLOPT_HTTPHEADER,     headers);
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  write_cb);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA,      &buf);
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, "Accept: application/json");
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      cookie = session_cookie_;
+    }
+    std::string cookie_hdr = "Cookie: " + cookie;
+    headers = curl_slist_append(headers, cookie_hdr.c_str());
 
-  const CURLcode rc = curl_easy_perform(curl);
-  if (rc != CURLE_OK) {
-    LOG(ERROR) << "[alarm] GET " << url << " failed: " << curl_easy_strerror(rc);
-    buf.clear();
-  } else {
+    curl_easy_setopt(curl, CURLOPT_URL,           url.c_str());
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT,       5L);   // NOLINT(runtime/int)
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL,      1L);   // NOLINT(runtime/int)
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER,    headers);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA,     &buf);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);  // NOLINT(runtime/int)
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);  // NOLINT(runtime/int)
+
+    const CURLcode rc = curl_easy_perform(curl);
     long http_code = 0;  // NOLINT(runtime/int)
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    if (rc == CURLE_OK)
+      curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (rc != CURLE_OK) {
+      LOG(ERROR) << "[alarm] GET " << url
+                 << " failed: " << curl_easy_strerror(rc);
+      return {};
+    }
+    if (http_code == 401 && attempt == 0) {
+      LOG(INFO) << "[alarm] session expired, re-authenticating";
+      std::lock_guard<std::mutex> lk(mu_);
+      session_cookie_.clear();
+      continue;
+    }
     if (http_code != 200) {
       LOG(ERROR) << "[alarm] GET " << url << " HTTP " << http_code;
-      buf.clear();
+      return {};
     }
+    return buf;
   }
-
-  curl_slist_free_all(headers);
-  curl_easy_cleanup(curl);
-  return buf;
+  return {};
 }
 
-void AlarmNotifier::http_post(const std::string& url, const std::string& body) {
-  CURL* curl = curl_easy_init();
-  if (!curl) return;
+void AlarmNotifier::http_post(const std::string& url,
+                              const std::string& body) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    std::string cookie;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      cookie = session_cookie_;
+    }
+    if (cookie.empty() && !login()) return;
 
-  struct curl_slist* headers = nullptr;
-  headers = curl_slist_append(headers, "Content-Type: application/json");
-  headers = curl_slist_append(headers, "Accept: application/json");
-  headers = curl_slist_append(headers, "X-Source: unifi-os");
-  std::string user_hdr = "X-UserId: " + user_id_;
-  headers = curl_slist_append(headers, user_hdr.c_str());
+    CURL* curl = curl_easy_init();
+    if (!curl) return;
 
-  // Discard response body.
-  auto discard = +[](char*, size_t s, size_t n, void*) -> size_t {
-    return s * n;
-  };
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Accept: application/json");
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      cookie = session_cookie_;
+    }
+    std::string cookie_hdr = "Cookie: " + cookie;
+    headers = curl_slist_append(headers, cookie_hdr.c_str());
 
-  curl_easy_setopt(curl, CURLOPT_URL,           url.c_str());
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT,        5L);  // NOLINT(runtime/int)
-  curl_easy_setopt(curl, CURLOPT_NOSIGNAL,       1L);  // NOLINT(runtime/int)
-  curl_easy_setopt(curl, CURLOPT_HTTPHEADER,     headers);
-  curl_easy_setopt(curl, CURLOPT_POSTFIELDS,     body.c_str());
-  curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE,
-                   static_cast<long>(body.size()));  // NOLINT(runtime/int)
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  discard);
+    auto discard = +[](char*, size_t s, size_t n, void*) -> size_t {
+      return s * n;
+    };
 
-  const CURLcode rc = curl_easy_perform(curl);
-  if (rc == CURLE_OK) {
+    curl_easy_setopt(curl, CURLOPT_URL,           url.c_str());
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT,       5L);   // NOLINT(runtime/int)
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL,      1L);   // NOLINT(runtime/int)
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER,    headers);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);  // NOLINT(runtime/int)
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);  // NOLINT(runtime/int)
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS,    body.c_str());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE,
+                     static_cast<long>(body.size()));  // NOLINT(runtime/int)
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard);
+
+    const CURLcode rc = curl_easy_perform(curl);
     long http_code = 0;  // NOLINT(runtime/int)
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    if (rc == CURLE_OK)
+      curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (rc != CURLE_OK) {
+      LOG(ERROR) << "[alarm] POST " << url
+                 << " failed: " << curl_easy_strerror(rc);
+      return;
+    }
+    if (http_code == 401 && attempt == 0) {
+      LOG(INFO) << "[alarm] session expired, re-authenticating";
+      std::lock_guard<std::mutex> lk(mu_);
+      session_cookie_.clear();
+      continue;
+    }
     if (http_code < 200 || http_code >= 300) {
       LOG(ERROR) << "[alarm] POST " << url << " HTTP " << http_code;
     } else {
       LOG(INFO) << "[alarm] POST " << url << " → " << http_code;
     }
-  } else {
-    LOG(ERROR) << "[alarm] POST " << url << " failed: "
-               << curl_easy_strerror(rc);
+    return;
   }
-
-  curl_slist_free_all(headers);
-  curl_easy_cleanup(curl);
 }
 
 // ============================================================
@@ -432,11 +476,99 @@ void AlarmNotifier::record_history(const AutomationEntry& automation,
 // ============================================================
 
 AlarmNotifier::AlarmNotifier(std::string protect_url,
-                             std::string user_id,
+                             std::string api_user,
+                             std::string api_pass,
                              std::string db_connstr)
     : protect_url_(std::move(protect_url)),
-      user_id_(std::move(user_id)),
+      api_user_(std::move(api_user)),
+      api_pass_(std::move(api_pass)),
       db_connstr_(std::move(db_connstr)) {}  // NOLINT(whitespace/indent_namespace)
+
+size_t AlarmNotifier::header_cb(char* ptr, size_t size, size_t nmemb,
+                                void* userdata) {
+  size_t total = size * nmemb;
+  auto* cookie = static_cast<std::string*>(userdata);
+  std::string line(ptr, total);
+  // Look for: set-cookie: TOKEN=<value>;
+  if (line.size() > 12 &&
+      (line.substr(0, 12) == "set-cookie: " ||
+       line.substr(0, 12) == "Set-Cookie: ")) {
+    auto val = line.substr(12);
+    if (val.substr(0, 6) == "TOKEN=") {
+      auto semi = val.find(';');
+      *cookie = val.substr(0, semi);
+    }
+  }
+  return total;
+}
+
+bool AlarmNotifier::login() {
+  std::string base;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    base = protect_url_;
+  }
+  // Strip /proxy/protect suffix — login is on the UniFi OS root.
+  auto pos = base.find("/proxy/protect");
+  if (pos != std::string::npos) base = base.substr(0, pos);
+  std::string url = base + "/api/auth/login";
+
+  std::string body = "{\"username\":\"" + api_user_ +
+                     "\",\"password\":\"" + api_pass_ + "\"}";
+
+  CURL* curl = curl_easy_init();
+  if (!curl) return false;
+
+  struct curl_slist* headers = nullptr;
+  headers = curl_slist_append(headers, "Content-Type: application/json");
+
+  std::string cookie;
+  auto discard = +[](char*, size_t s, size_t n, void*) -> size_t {
+    return s * n;
+  };
+
+  curl_easy_setopt(curl, CURLOPT_URL,            url.c_str());
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT,        10L);  // NOLINT(runtime/int)
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL,       1L);   // NOLINT(runtime/int)
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER,     headers);
+  curl_easy_setopt(curl, CURLOPT_POSTFIELDS,     body.c_str());
+  curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE,
+                   static_cast<long>(body.size()));  // NOLINT(runtime/int)
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);  // NOLINT(runtime/int)
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);  // NOLINT(runtime/int)
+  curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
+  curl_easy_setopt(curl, CURLOPT_HEADERDATA,     &cookie);
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  discard);
+
+  const CURLcode rc = curl_easy_perform(curl);
+  long http_code = 0;  // NOLINT(runtime/int)
+  if (rc == CURLE_OK)
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+
+  curl_slist_free_all(headers);
+  curl_easy_cleanup(curl);
+
+  if (rc != CURLE_OK) {
+    LOG(ERROR) << "[alarm] login failed: " << curl_easy_strerror(rc);
+    return false;
+  }
+  if (http_code != 200) {
+    LOG(ERROR) << "[alarm] login HTTP " << http_code
+               << " (check --api_user / --api_pass)";
+    return false;
+  }
+  if (cookie.empty()) {
+    LOG(ERROR) << "[alarm] login succeeded but no TOKEN cookie received";
+    return false;
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    session_cookie_ = cookie;
+  }
+  LOG(INFO) << "[alarm] logged in as " << api_user_;
+  return true;
+}
 
 void AlarmNotifier::refresh_alarms() {
   std::string url;
@@ -524,73 +656,6 @@ void AlarmNotifier::notify(const std::string& obj_type,
       last_fired_[automation.id] = ts_ms;
     }
   }
-}
-
-// ---------------------------------------------------------------------------
-// discover_protect_user_id()
-//
-// Reads the cached user ID from `/root/.config/onvif-recorder-api-key`.  If the
-// cache is missing, queries the unifi-core PostgreSQL database on port 5432 for
-// the first row of `user_settings.user_id` and writes the result back to the
-// cache for subsequent runs.
-// ---------------------------------------------------------------------------
-namespace {
-constexpr const char kApiKeyPath[] = "/root/.config/onvif-recorder-api-key";
-}  // namespace
-
-std::string discover_protect_user_id() {
-  // 1. Try reading cached value.
-  {
-    std::ifstream f(kApiKeyPath);
-    std::string line;
-    if (f.is_open() && std::getline(f, line) && line.size() >= 32) {
-      while (!line.empty() && (line.back() == '\n' || line.back() == '\r' ||
-                               line.back() == ' '))
-        line.pop_back();
-      if (!line.empty()) {
-        LOG(INFO) << "[alarm] loaded user ID from " << kApiKeyPath;
-        return line;
-      }
-    }
-  }
-
-  // 2. Query unifi-core DB (port 5432) for the owner's user ID.
-  PGconn* conn = PQconnectdb(
-      "host=/run/postgresql port=5432 dbname=unifi-core user=postgres");
-  if (PQstatus(conn) != CONNECTION_OK) {
-    LOG(ERROR) << "[alarm] cannot discover user ID: unifi-core DB: "
-               << PQerrorMessage(conn);
-    PQfinish(conn);
-    return {};
-  }
-
-  PGresult* res = PQexec(conn,
-      "SELECT user_id FROM user_settings LIMIT 1");
-  std::string user_id;
-  if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0) {
-    user_id = PQgetvalue(res, 0, 0);
-    while (!user_id.empty() && user_id.back() == ' ') user_id.pop_back();
-  }
-  PQclear(res);
-  PQfinish(conn);
-
-  if (user_id.empty()) {
-    LOG(ERROR) << "[alarm] no user_id found in unifi-core user_settings";
-    return {};
-  }
-
-  // 3. Cache to disk for future runs.
-  {
-    (void)mkdir("/root/.config", 0755);
-    std::ofstream f(kApiKeyPath);
-    if (f.is_open()) {
-      f << user_id << '\n';
-      LOG(INFO) << "[alarm] saved user ID to " << kApiKeyPath;
-    } else {
-      LOG(ERROR) << "[alarm] could not write " << kApiKeyPath;
-    }
-  }
-  return user_id;
 }
 
 }  // namespace onvif

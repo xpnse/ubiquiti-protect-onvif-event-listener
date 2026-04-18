@@ -24,43 +24,23 @@
 
 namespace onvif {
 
-/// Read the cached Protect API user ID from the config file, or discover it
-/// from the unifi-core PostgreSQL database and save it.
-///
-/// The cached value is stored at `/root/.config/onvif-recorder-api-key` (one
-/// user_id string per line).  When absent, discover_protect_user_id() connects
-/// to `host=/run/postgresql port=5432 dbname=unifi-core user=postgres` and
-/// reads `SELECT user_id FROM user_settings LIMIT 1`, then writes the result
-/// to the cache file for subsequent runs.
-///
-/// Returns the empty string on failure (no cache file, DB unreachable, or no
-/// rows in user_settings).
-std::string discover_protect_user_id();
-
 /**
  * AlarmNotifier
  *
  * Triggers UniFi Protect automations (e.g. "Make Sound for detection") when a
- * smart detection event is recorded.  Uses the local Protect API on port 7080
- * with X-UserId auth bypass from localhost.
+ * smart detection event is recorded.  Authenticates via the UniFi OS login
+ * endpoint and uses the session cookie for API calls.
  *
  * Records automation history in the Protect DB so hits appear in the Protect UI
  * and respects the "ignore repeated" cooldown setting.
- *
- * Usage
- * -----
- *   AlarmNotifier notifier("http://localhost:7080", "user-uuid", db_connstr);
- *   notifier.refresh_alarms();
- *
- *   // On each detection event:
- *   notifier.notify("person", "FC5F49CA68D4", event_id, ts_ms);
  *
  * Thread-safe: notify() may be called concurrently from multiple camera threads.
  */
 class AlarmNotifier {
  public:
   AlarmNotifier(std::string protect_url,
-                std::string user_id,
+                std::string api_user,
+                std::string api_pass,
                 std::string db_connstr = "");
 
   /// Fetch the current automation list from Protect API and cache it.
@@ -88,16 +68,20 @@ class AlarmNotifier {
   };
 
   std::string protect_url_;
-  std::string user_id_;
+  std::string api_user_;
+  std::string api_pass_;
+  std::string session_cookie_;  // TOKEN=... cookie value
   std::string db_connstr_;
   std::mutex mu_;
   std::vector<AutomationEntry> automations_;  // protected by mu_
   std::map<std::string, uint64_t> last_fired_;  // automation_id → ms, protected by mu_
   std::chrono::steady_clock::time_point last_refresh_{};
 
+  bool login();
   static std::vector<AutomationEntry> parse_automations(
       const std::string& json);
   static size_t write_cb(char* ptr, size_t size, size_t nmemb, void* userdata);
+  static size_t header_cb(char* ptr, size_t size, size_t nmemb, void* userdata);
   std::string http_get(const std::string& url);
   void http_post(const std::string& url, const std::string& body);
   void record_history(const AutomationEntry& automation,
