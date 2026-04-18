@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+
+ROUTER=root@192.168.10.5
+NAS="steve@nas.local -p 422"
+DIST=/Volumes/homes/steve/unifi-protect/ubiquiti-protect-onvif-event-listener/dist/onvif_recorder.arm64
+
+# Build on NAS
+ssh $NAS "export PATH=/usr/local/bin:/usr/bin:/bin:\$PATH && \
+  cd /var/services/homes/steve/unifi-protect/ubiquiti-protect-onvif-event-listener && \
+  rm -f .docker_arm64_cache && \
+  ./build-in-docker.sh --arm64"
+
+# Stop, deploy, restart
+ssh $ROUTER "systemctl stop onvif-recorder"
+scp "$DIST" $ROUTER:/root/onvif_recorder
+ssh $ROUTER "chmod +x /root/onvif_recorder && systemctl start onvif-recorder"

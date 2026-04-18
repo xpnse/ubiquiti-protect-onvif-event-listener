@@ -150,6 +150,17 @@ cc_library(
 )
 
 cc_library(
+    name = "rtsp_snapshot",
+    srcs = ["src/rtsp_snapshot.cpp"],
+    hdrs = ["src/rtsp_snapshot.hpp"],
+    strip_include_prefix = "src",
+    deps = [
+        "@com_google_absl//absl/log:log",
+    ] + _CURL,
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "detection_recorder",
     srcs = ["src/detection_recorder.cpp"],
     hdrs = ["src/detection_recorder.hpp"],
@@ -159,6 +170,7 @@ cc_library(
         ":jpeg_crop",
         ":object_detect",
         ":onvif_listener",
+        ":rtsp_snapshot",
         ":ubv_thumbnail",
         ":util",
         "@com_google_absl//absl/log:log",
@@ -240,6 +252,7 @@ cc_binary(
         ":object_detect",
         ":onvif_listener",
         ":protect_ui_patch",
+        ":rtsp_snapshot",
         ":unifi_camera_config",
         ":util",
         "@com_google_absl//absl/flags:flag",

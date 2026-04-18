@@ -1,0 +1,82 @@
+#!/bin/bash
+# Test RTSP snapshot latency locally using the same FFmpeg flags as persistent mode.
+# Usage: scripts/test-rtsp-latency <rtsp_url> [duration_sec]
+#
+# Example:
+#   scripts/test-rtsp-latency rtsp://192.168.10.32:8554/doorbell 30
+#
+# Opens the snapshot in Preview and refreshes every second so you can compare
+# against a live RTSP viewer.  Press Ctrl-C to stop.
+set -euo pipefail
+
+URL="${1:?Usage: $0 <rtsp_url> [duration_sec]}"
+DURATION="${2:-30}"
+OUT="/tmp/rtsp_latency_test.jpg"
+
+if ! command -v ffmpeg &>/dev/null; then
+  echo "ffmpeg not found — install with: brew install ffmpeg"
+  exit 1
+fi
+
+rm -f "$OUT"
+
+echo "Starting persistent FFmpeg stream → $OUT"
+echo "URL: $URL"
+echo "Will run for ${DURATION}s.  Ctrl-C to stop early."
+echo ""
+
+ffmpeg \
+  -fflags nobuffer+genpts+discardcorrupt \
+  -flags low_delay \
+  -avioflags direct \
+  -analyzeduration 0 \
+  -probesize 32768 \
+  -rtsp_transport tcp \
+  -i "$URL" \
+  -r 1 \
+  -update 1 \
+  -q:v 2 \
+  -y "$OUT" \
+  -loglevel warning &
+FFMPEG_PID=$!
+trap "kill $FFMPEG_PID 2>/dev/null; wait $FFMPEG_PID 2>/dev/null; exit" INT TERM
+
+# Wait for first frame
+echo -n "Waiting for first frame"
+for i in $(seq 1 30); do
+  if [ -s "$OUT" ]; then
+    echo " ready (${i}s)"
+    break
+  fi
+  echo -n "."
+  sleep 1
+done
+
+if [ ! -s "$OUT" ]; then
+  echo " timed out — no frame received in 30s"
+  kill $FFMPEG_PID 2>/dev/null
+  exit 1
+fi
+
+echo "Monitoring file age for ${DURATION}s..."
+echo "  age = how many seconds since the file was last written"
+echo ""
+
+for i in $(seq 1 "$DURATION"); do
+  if [ -f "$OUT" ]; then
+    file_mtime=$(stat -f %m "$OUT")
+    now=$(date +%s)
+    age=$((now - file_mtime))
+    printf "  t=%3ds  file_age=%ds\n" "$i" "$age"
+    osascript -e 'tell application "Preview" to close every window' 2>/dev/null
+    open "$OUT"
+  fi
+  sleep 1
+done
+
+osascript -e 'tell application "Preview" to quit' 2>/dev/null
+
+kill $FFMPEG_PID 2>/dev/null
+wait $FFMPEG_PID 2>/dev/null
+echo ""
+echo "Done.  file_age should stay at 0-1s.  If it drifts, there's a buffering problem."

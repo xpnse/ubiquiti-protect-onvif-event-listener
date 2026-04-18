@@ -30,7 +30,8 @@
 
 namespace onvif {
 
-class AlarmNotifier;  // forward declaration; full definition in alarm_notifier.hpp
+class AlarmNotifier;          // forward declaration
+class RtspSnapshotManager;   // forward declaration
 
 /**
  * DetectionRecorder
@@ -170,7 +171,10 @@ class DetectionRecorder {
 
   /// Process one ONVIF event. Ignores events that are not human/vehicle
   /// detections. Thread-safe.
-  void on_event(const OnvifEvent& ev);
+  /// When @p rtsp is non-null and has the camera registered, the snapshot
+  /// is grabbed via FFmpeg/RTSP instead of the HTTP snapshot URL.
+  void on_event(const OnvifEvent& ev,
+                RtspSnapshotManager* rtsp = nullptr);
 
   /// Scan the last @p days of ended events in the database and merge
   /// consecutive detections from the same camera with the same type if the

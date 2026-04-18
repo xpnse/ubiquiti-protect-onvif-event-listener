@@ -40,6 +40,7 @@
 #include "alarm_notifier.hpp"
 #include "jpeg_crop.hpp"
 #include "object_detect.hpp"
+#include "rtsp_snapshot.hpp"
 #include "ubv_thumbnail.hpp"
 
 namespace onvif {
@@ -981,7 +982,8 @@ void DetectionRecorder::set_ubv_dir(const std::string& dir) {
     mkdir(dir.c_str(), 0755);
 }
 
-void DetectionRecorder::on_event(const OnvifEvent& ev) {
+void DetectionRecorder::on_event(const OnvifEvent& ev,
+                                 RtspSnapshotManager* rtsp) {
   // --- Per-camera capability tracking and basic-motion suppression ---
   // AI events (FieldDetector, HumanShapeDetect) mark the camera as AI-capable
   // so that subsequent CellMotionDetector events are suppressed.  This avoids
@@ -1105,7 +1107,23 @@ void DetectionRecorder::on_event(const OnvifEvent& ev) {
 
     // 3. Fetch snapshot if the backend needs it.
     std::vector<unsigned char> snapshot;
-    if (db_->needs_snapshot() && !snap_url.empty()) {
+    if (db_->needs_snapshot() && rtsp && rtsp->has_camera(ev.camera_ip)) {
+      LOG(INFO) << '[' << ev.camera_ip << "] grabbing RTSP snapshot";
+      snapshot = rtsp->grab(ev.camera_ip);
+      if (snapshot.empty()) {
+        LOG(WARNING) << '[' << ev.camera_ip << "] RTSP snapshot failed, "
+                     << "falling back to HTTP";
+        if (!snap_url.empty())
+          snapshot = fetch_snapshot(snap_url, snap_user, snap_pass);
+      }
+      if (snapshot.empty()) {
+        LOG(WARNING) << '[' << ev.camera_ip << "] snapshot fetch failed "
+                     << "(thumbnail will be missing)";
+      } else {
+        LOG(INFO) << '[' << ev.camera_ip << "] snapshot: "
+                  << snapshot.size() << " bytes";
+      }
+    } else if (db_->needs_snapshot() && !snap_url.empty()) {
       LOG(INFO) << '[' << ev.camera_ip << "] fetching snapshot from "
                 << snap_url;
       snapshot = fetch_snapshot(snap_url, snap_user, snap_pass);

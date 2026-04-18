@@ -96,6 +96,8 @@ src/
   object_detect.hpp/.cpp        — NanoDet-M on-device object detection via NCNN
                                     Built with WITH_NCNN on both x86 and ARM64 (NEON SIMD)
   unifi_camera_config.hpp/.cpp  — Load camera credentials from UniFi Protect DB
+  rtsp_snapshot.hpp/.cpp        — FFmpeg RTSP snapshot manager (on-demand / persistent)
+                                    Auto-downloads static FFmpeg build on first use
   event_recorder.hpp/.cpp       — Thread-safe JSON Lines writer for parsed ONVIF events
   util.hpp/.cpp                 — Shared UUID, timestamp, JSON string helpers
   main.cpp                      — Binary entry point
@@ -248,9 +250,14 @@ All configuration is now via `absl::flags`. Pass `--help` for the full list.
 | `--poll_interval_sec` | `10` | Seconds between motion-event poll cycles for first-party cameras. |
 | `--change_log` | _(empty)_ | Path for cameras-table change log (JSON Lines). Records old/new values for rollback. |
 | `--rollback` | _(empty)_ | Undo cameras-table changes and exit. Values: `third_party`, `first_party`, `all`. |
-| `--protect_url` | `http://localhost:7080` | Base URL for the local Protect API used to trigger automations on smart detection events. |
-| `--protect_user_id` | _(auto-discovered)_ | X-UserId header for Protect API auth bypass. Auto-discovered from unifi-core DB on first run and cached to `/root/.config/onvif-recorder-api-key`. Pass explicitly to override. |
+| `--protect_url` | `https://localhost` | Base URL for the UniFi OS console. Used for login and Protect API requests. |
+| `--api_user` | _(empty)_ | Username for UniFi OS login. Required for alarm automation triggers. |
+| `--api_pass` | _(empty)_ | Password for UniFi OS login. Required with `--api_user`. |
 | `--patch_alarm_picker` | `true` | Live-patch the Protect UI to allow third-party cameras in the alarm creation picker. Re-applied on every startup so it survives firmware updates. |
+| `--rtsp_snapshot` | _(empty)_ | Use FFmpeg RTSP snapshots instead of HTTP. Comma-separated IPs or `all`. Cameras must have `rtspUrl` in the Protect DB (or an override via `--rtsp_url`). |
+| `--rtsp_url` | _(empty)_ | Override RTSP URLs for specific cameras. Comma-separated `ip=url` pairs, e.g. `192.168.10.39=rtsp://10.0.0.1:8554/doorbell`. Cameras listed here are automatically included in `--rtsp_snapshot`. |
+| `--rtsp_persistent` | _(empty)_ | Keep FFmpeg RTSP streams alive continuously. Comma-separated IPs or `all`. Sub-100ms latency, ~30-50 MB RAM per stream. Only for cameras in `--rtsp_snapshot`. |
+| `--ffmpeg_dir` | `/root/ffmpeg` | Directory for the FFmpeg binary. A static build is auto-downloaded if not present. |
 
 Logging uses absl/log. `--verbose` calls `absl::SetMinLogLevel(kInfo)`; default is `kError`.
 `enable_verbose_logging()` has been removed from `OnvifListener`; set log level via absl before calling `run()`.

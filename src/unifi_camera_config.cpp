@@ -168,6 +168,7 @@ absl::StatusOr<std::vector<onvif::CameraConfig>> load_cameras(
     std::string username     = internal::json_get(info, "username");
     std::string password     = internal::json_get(info, "password");
     std::string snapshot_url = internal::json_get(info, "snapshotUrl");
+    std::string rtsp_url     = internal::json_get(info, "rtspUrl");
     std::string port         = internal::json_get(info, "port");
     if (username.empty() || password.empty()) continue;
 
@@ -190,6 +191,8 @@ absl::StatusOr<std::vector<onvif::CameraConfig>> load_cameras(
       cam.snapshot_url = cam.http_base()
           + ((slash == std::string::npos) ? "/" : snapshot_url.substr(slash));
     }
+
+    cam.rtsp_url = rtsp_url;
 
     cameras.push_back(cam);
   }

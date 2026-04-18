@@ -22,6 +22,7 @@
  *   - polls motion events from first-party cameras and runs NanoDet-M detection
  */
 
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/utsname.h>
@@ -54,6 +55,7 @@
 #include "object_detect.hpp"
 #include "onvif_listener.hpp"
 #include "protect_ui_patch.hpp"
+#include "rtsp_snapshot.hpp"
 #include "unifi_camera_config.hpp"
 #include "util.hpp"
 
@@ -93,13 +95,14 @@ ABSL_FLAG(std::string, raw_log, "",
     "Path for the raw SOAP exchange JSON Lines log file. "
     "Each line is one full HTTP request/response pair (large). "
     "Empty (default) disables this log.");
-ABSL_FLAG(std::string, protect_url, "http://localhost:7080",
-    "Base URL for the local Protect API used to trigger automations "
-    "(e.g. 'Make Sound for detection') on smart detection events.");
-ABSL_FLAG(std::string, protect_user_id, "",
-    "X-UserId header value for Protect API auth bypass from localhost. "
-    "Obtain with: psql -h /run/postgresql -p 5432 -d unifi-core "
-    "-c \"SELECT id FROM users LIMIT 1\"");
+ABSL_FLAG(std::string, protect_url, "https://localhost",
+    "Base URL for the UniFi OS console used for Protect API requests. "
+    "Requires --api_user and --api_pass for authentication.");
+ABSL_FLAG(std::string, api_user, "",
+    "Username for UniFi OS login (POST /api/auth/login). "
+    "Required for alarm automation triggers.");
+ABSL_FLAG(std::string, api_pass, "",
+    "Password for UniFi OS login. Required with --api_user.");
 ABSL_FLAG(std::string, default_object_type, "person",
     "Object type reported for generic motion events (CellMotionDetector, "
     "VideoSource/MotionAlarm) when the camera does not identify a type. "
@@ -159,16 +162,75 @@ ABSL_FLAG(bool, patch_alarm_picker, true,
 ABSL_FLAG(uint16_t, log_port, 7890,
     "TCP port for the in-memory log viewer (loopback only). "
     "Served via nginx at /onvif/events/log with Protect auth.");
+ABSL_FLAG(std::string, rtsp_snapshot, "",
+    "Use FFmpeg RTSP snapshots instead of HTTP for these cameras. "
+    "Comma-separated IPs or 'all', e.g. '192.168.10.66,192.168.10.67' "
+    "or 'all'. Cameras must have an rtspUrl in the Protect database "
+    "(or an override via --rtsp_url). "
+    "Empty (default) uses HTTP snapshot URLs.");
+ABSL_FLAG(std::string, rtsp_url, "",
+    "Override RTSP URLs for specific cameras. Comma-separated ip=url pairs, "
+    "e.g. '192.168.10.39=rtsp://10.0.0.1:8554/doorbell,"
+    "192.168.10.66=rtsp://10.0.0.1:8554/garage'. "
+    "Cameras listed here are automatically included in --rtsp_snapshot.");
+ABSL_FLAG(std::string, rtsp_persistent, "",
+    "Keep FFmpeg RTSP streams alive continuously for these cameras. "
+    "Comma-separated IPs or 'all'. Reduces snapshot latency to sub-100ms "
+    "at the cost of ~30-50 MB RAM per stream. Only applies to cameras "
+    "also listed in --rtsp_snapshot. Empty (default) uses on-demand mode.");
+ABSL_FLAG(std::string, ffmpeg_dir, "/root/ffmpeg",
+    "Directory for the FFmpeg binary. A static build is downloaded "
+    "automatically if not present.");
 
 // ============================================================
 // Signal handling
 // ============================================================
-static onvif::OnvifListener* g_listener = nullptr;
-static onvif::MotionPoller*  g_poller   = nullptr;
+static constexpr const char kPidFile[] = "/var/run/onvif_recorder.pid";
+
+static onvif::OnvifListener*        g_listener     = nullptr;
+static onvif::MotionPoller*         g_poller       = nullptr;
+static onvif::RtspSnapshotManager*  g_rtsp_manager = nullptr;
+static int                          g_pid_fd       = -1;
+
+static bool acquire_pid_lock() {
+  g_pid_fd = open(kPidFile, O_CREAT | O_RDWR, 0644);
+  if (g_pid_fd < 0) {
+    LOG(ERROR) << "Cannot open PID file " << kPidFile << ": "
+               << std::strerror(errno);
+    return false;
+  }
+  if (flock(g_pid_fd, LOCK_EX | LOCK_NB) != 0) {
+    LOG(ERROR) << "Another instance of onvif_recorder is already running";
+    close(g_pid_fd);
+    g_pid_fd = -1;
+    return false;
+  }
+  if (ftruncate(g_pid_fd, 0) == 0) {
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%d\n", getpid());
+    (void)write(g_pid_fd, buf, static_cast<size_t>(n));
+  }
+  return true;
+}
+
+static void release_pid_lock() {
+  if (g_pid_fd >= 0) {
+    unlink(kPidFile);
+    close(g_pid_fd);
+    g_pid_fd = -1;
+  }
+}
+
+static void kill_stale_ffmpeg() {
+  int rc = std::system("killall -q ffmpeg 2>/dev/null");  // NOLINT
+  if (rc == 0)
+    LOG(INFO) << "Killed stale ffmpeg processes from a previous run";
+}
 
 static void signal_handler(int) {
-  if (g_listener) g_listener->stop();
-  if (g_poller)   g_poller->stop();
+  if (g_listener)     g_listener->stop();
+  if (g_poller)       g_poller->stop();
+  if (g_rtsp_manager) g_rtsp_manager->stop();
 }
 
 // ============================================================
@@ -186,6 +248,48 @@ static std::vector<std::string> parse_csv(const std::string& s) {
     while (!item.empty() && item.back() == ' ')  item.pop_back();
     if (!item.empty()) result.push_back(std::move(item));
     pos = comma + 1;
+  }
+  return result;
+}
+
+static std::string strip_port(const std::string& ip) {
+  auto colon = ip.find(':');
+  return (colon != std::string::npos) ? ip.substr(0, colon) : ip;
+}
+
+// ============================================================
+// Parse "ip=url,ip=url,..." into a map.
+// ============================================================
+static std::map<std::string, std::string> parse_url_overrides(
+    const std::string& flag_value) {
+  std::map<std::string, std::string> result;
+  if (flag_value.empty()) return result;
+  auto items = parse_csv(flag_value);
+  for (const auto& item : items) {
+    auto eq = item.find('=');
+    if (eq != std::string::npos && eq > 0 && eq + 1 < item.size()) {
+      result[item.substr(0, eq)] = item.substr(eq + 1);
+    }
+  }
+  return result;
+}
+
+// ============================================================
+// Parse comma-separated IP list or "all" into a set.
+// When the value is "all", every IP in @p all_ips is included.
+// ============================================================
+static std::set<std::string> parse_ip_set(
+    const std::string& flag_value,
+    const std::vector<std::string>& all_ips) {
+  std::set<std::string> result;
+  if (flag_value.empty()) return result;
+  auto items = parse_csv(flag_value);
+  for (const auto& item : items) {
+    if (item == "all") {
+      result.insert(all_ips.begin(), all_ips.end());
+      return result;
+    }
+    result.insert(item);
   }
   return result;
 }
@@ -281,6 +385,9 @@ int main(int argc, char* argv[]) {
   } else {
     absl::SetStderrThreshold(absl::LogSeverityAtLeast::kError);
   }
+
+  if (!acquire_pid_lock()) return 1;
+  kill_stale_ffmpeg();
 
   const std::string db_conn     = absl::GetFlag(FLAGS_db_conn);
   const std::string db_host     = absl::GetFlag(FLAGS_db_host);
@@ -642,19 +749,19 @@ int main(int argc, char* argv[]) {
   }
 
   // AlarmNotifier: triggers Protect automations (e.g. chime play) on detections.
-  // Auto-discover user ID if not explicitly set via flag.
-  std::string protect_user_id = absl::GetFlag(FLAGS_protect_user_id);
-  if (protect_user_id.empty())
-    protect_user_id = onvif::discover_protect_user_id();
+  const std::string api_user = absl::GetFlag(FLAGS_api_user);
+  const std::string api_pass = absl::GetFlag(FLAGS_api_pass);
 
   std::unique_ptr<onvif::AlarmNotifier> alarm_notifier;
-  if (!protect_user_id.empty()) {
+  if (!api_user.empty() && !api_pass.empty()) {
     alarm_notifier = std::make_unique<onvif::AlarmNotifier>(
-        absl::GetFlag(FLAGS_protect_url), protect_user_id, db_conn);
+        absl::GetFlag(FLAGS_protect_url) + "/proxy/protect",
+        api_user, api_pass, db_conn);
     alarm_notifier->refresh_alarms();
     det_rec.set_alarm_notifier(alarm_notifier.get());
   } else {
-    LOG(INFO) << "[alarm] user ID not found; automation triggers disabled";
+    LOG(INFO) << "[alarm] --api_user/--api_pass not set; "
+              << "automation triggers disabled";
   }
   if (motion_poller && alarm_notifier)
     motion_poller->set_alarm_notifier(alarm_notifier.get());
@@ -684,6 +791,50 @@ int main(int argc, char* argv[]) {
       LOG(INFO) << "[startup] purged " << n << " orphaned row(s)";
   }
 
+  // Set up RTSP snapshot manager if requested.
+  // Flag values use bare IPs (no port), but cam.ip from the DB may include
+  // a port suffix (e.g. "192.168.10.66:8000").  Strip the port for lookups.
+  std::vector<std::string> all_camera_ips;
+  for (const auto& cam : cameras) all_camera_ips.push_back(strip_port(cam.ip));
+  const auto rtsp_url_overrides = parse_url_overrides(
+      absl::GetFlag(FLAGS_rtsp_url));
+  auto rtsp_ips = parse_ip_set(
+      absl::GetFlag(FLAGS_rtsp_snapshot), all_camera_ips);
+  for (const auto& [ip, url] : rtsp_url_overrides)
+    rtsp_ips.insert(ip);
+  const auto rtsp_persistent_ips = parse_ip_set(
+      absl::GetFlag(FLAGS_rtsp_persistent), all_camera_ips);
+
+  onvif::RtspSnapshotManager rtsp_manager;
+  if (!rtsp_ips.empty()) {
+    const std::string ffmpeg_dir = absl::GetFlag(FLAGS_ffmpeg_dir);
+    const std::string ffmpeg_bin =
+        onvif::RtspSnapshotManager::EnsureFfmpeg(ffmpeg_dir);
+    if (ffmpeg_bin.empty()) {
+      LOG(ERROR) << "[rtsp] FFmpeg not available — RTSP snapshots disabled";
+    } else {
+      rtsp_manager.set_ffmpeg_path(ffmpeg_bin);
+      for (const auto& cam : cameras) {
+        const std::string bare_ip = strip_port(cam.ip);
+        if (!rtsp_ips.count(bare_ip)) continue;
+        auto it = rtsp_url_overrides.find(bare_ip);
+        bool is_override = it != rtsp_url_overrides.end();
+        std::string url = is_override ? it->second : cam.rtsp_url;
+        if (url.empty()) {
+          LOG(WARNING) << "[rtsp] " << cam.ip
+                       << " listed in --rtsp_snapshot but has no rtspUrl"
+                          " in DB or --rtsp_url override";
+          continue;
+        }
+        bool persistent = rtsp_persistent_ips.count(bare_ip) > 0;
+        rtsp_manager.add_camera(cam.ip, url,
+                                is_override ? "" : cam.user,
+                                is_override ? "" : cam.password,
+                                persistent);
+      }
+    }
+  }
+
   for (auto cam : cameras) {
     cam.max_consecutive_failures = 3;
     listener.add_camera(cam);
@@ -694,23 +845,32 @@ int main(int argc, char* argv[]) {
   if (!raw_log.empty())
     listener.enable_raw_recording(raw_log);
 
+  // Start persistent RTSP streams before the listener.
+  if (!rtsp_ips.empty()) {
+    g_rtsp_manager = &rtsp_manager;
+    rtsp_manager.start();
+  }
+
   // Start the motion poller before the listener (non-blocking).
   if (motion_poller) {
     g_poller = motion_poller.get();
     motion_poller->start();
   }
 
-  listener.run([event_rec, &det_rec](const onvif::OnvifEvent& ev) {
+  listener.run([event_rec, &det_rec, &rtsp_manager](const onvif::OnvifEvent& ev) {
     if (event_rec) event_rec->write(ev);
-    det_rec.on_event(ev);
+    det_rec.on_event(ev, &rtsp_manager);
   });
 
   // Clean shutdown.
+  rtsp_manager.stop();
+  g_rtsp_manager = nullptr;
   if (motion_poller)
     motion_poller->stop();
   g_poller   = nullptr;
   g_listener = nullptr;
   onvif::global_cleanup();
+  release_pid_lock();
   LOG(INFO) << "Done";
   return 0;
 }
