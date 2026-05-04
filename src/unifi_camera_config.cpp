@@ -168,6 +168,10 @@ absl::StatusOr<std::vector<onvif::CameraConfig>> load_cameras(
     std::string username     = internal::json_get(info, "username");
     std::string password     = internal::json_get(info, "password");
     std::string snapshot_url = internal::json_get(info, "snapshotUrl");
+    std::string rtsp_url     = internal::json_get(info, "rtspUrl");
+    if (rtsp_url.empty()) rtsp_url = internal::json_get(info, "rtspURL");
+    if (rtsp_url.empty()) rtsp_url = internal::json_get(info, "rtsp");
+    if (rtsp_url.empty()) rtsp_url = internal::json_get(info, "streamUrl");
     std::string port         = internal::json_get(info, "port");
     if (username.empty() || password.empty()) continue;
 
@@ -187,6 +191,7 @@ absl::StatusOr<std::vector<onvif::CameraConfig>> load_cameras(
     // snapshot CGI on 80), so reconstructing the host via the ONVIF port
     // yields the wrong URL.
     cam.snapshot_url = std::move(snapshot_url);
+    cam.rtsp_url     = std::move(rtsp_url);
 
     cameras.push_back(cam);
   }

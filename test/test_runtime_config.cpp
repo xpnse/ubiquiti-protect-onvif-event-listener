@@ -29,6 +29,7 @@ ABSL_FLAG(bool, verbose, false, "test");
 ABSL_FLAG(bool, detect_override, false, "test");
 ABSL_FLAG(int32_t, coalesce_window_sec, 30, "test");
 ABSL_FLAG(std::string, first_party_cameras, "", "test");
+ABSL_FLAG(std::string, ffmpeg_snapshot_cameras, "", "test");
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -60,6 +61,7 @@ static void reset_flags() {
   absl::SetFlag(&FLAGS_detect_override, false);
   absl::SetFlag(&FLAGS_coalesce_window_sec, 30);
   absl::SetFlag(&FLAGS_first_party_cameras, std::string());
+  absl::SetFlag(&FLAGS_ffmpeg_snapshot_cameras, std::string());
 }
 
 // ---------------------------------------------------------------
@@ -88,10 +90,11 @@ static void test_typed_overrides() {
   check(write(path,
         R"({"verbose":"true","detect_override":"true",)"
         R"("coalesce_window_sec":"120",)"
-        R"("first_party_cameras":"id1,id2"})"),
+        R"("first_party_cameras":"id1,id2",)"
+        R"("ffmpeg_snapshot_cameras":"all"})"),
         "write typed config");
   int n = runtime_config::LoadFromFile(path);
-  check(n >= 4, "expected >=4 overrides applied (got " +
+  check(n >= 5, "expected >=5 overrides applied (got " +
                     std::to_string(n) + ")");
   check(absl::GetFlag(FLAGS_verbose), "verbose set to true");
   check(absl::GetFlag(FLAGS_detect_override), "detect_override set to true");
@@ -99,6 +102,8 @@ static void test_typed_overrides() {
         "coalesce_window_sec set to 120");
   check(absl::GetFlag(FLAGS_first_party_cameras) == "id1,id2",
         "first_party_cameras set to CSV");
+  check(absl::GetFlag(FLAGS_ffmpeg_snapshot_cameras) == "all",
+        "ffmpeg_snapshot_cameras set");
 }
 
 // ---------------------------------------------------------------

@@ -73,6 +73,16 @@ const std::vector<Entry>& Schema() {
      "audio-capable camera at startup.  Empty leaves the existing setting "
      "alone.",
      "Cameras"},
+    {"ffmpeg_snapshot_cameras", Type::String,
+     "Force selected third-party cameras to use ffmpeg-generated JPEG "
+     "snapshots. Use 'all' or comma-separated camera IPs, IDs, or MACs.",
+     "Cameras"},
+    {"ffmpeg_snapshot_rtsp", Type::String,
+     "Optional camera=rtsp://... overrides for ffmpeg snapshots.",
+     "Cameras"},
+    {"ffmpeg_snapshot_dir", Type::String,
+     "Directory where ffmpeg writes one JPEG per selected camera.",
+     "Cameras"},
 
     // ---- MSR forwarding ----
     {"msr_url", Type::String,

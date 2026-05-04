@@ -115,6 +115,9 @@ struct CameraConfig {
     std::string user;
     std::string password;
     std::string snapshot_url;  ///< Optional HTTP URL used to capture a snapshot image
+    std::string rtsp_url;      ///< Optional RTSP URL used by ffmpeg snapshots
+    std::string snapshot_file; ///< Optional local JPEG file used instead of snapshot_url
+    bool force_ffmpeg_snapshot{false};
 
     /// Returns "http://host" or "http://host:port".
     /// All HTTP URL construction must go through this method so that port

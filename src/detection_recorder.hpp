@@ -389,6 +389,7 @@ class DetectionRecorder {
 
   struct SnapshotInfo {
     std::string url;
+    std::string file;
     std::string user;
     std::string password;
   };
@@ -401,6 +402,10 @@ class DetectionRecorder {
 
   // Snapshot info per camera IP -- written before run(), read-only after.
   std::map<std::string, SnapshotInfo> snapshot_info_;
+
+  // Camera IP -> last wall-clock time a missing ffmpeg snapshot warning was
+  // emitted. Avoids flooding logs when ffmpeg cannot connect to a stream.
+  std::map<std::string, uint64_t> snapshot_missing_warn_ms_;
 
   // Camera IP -> UniFi Protect UUID (from register_camera).
   // Written before run(); read-only after that.

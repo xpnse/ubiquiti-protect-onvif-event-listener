@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -202,6 +203,19 @@ static std::vector<unsigned char> fetch_snapshot(const std::string& url,
   }
 
   curl_easy_cleanup(curl);
+  return buf;
+}
+
+static std::vector<unsigned char> read_snapshot_file(const std::string& path) {
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f.is_open()) return {};
+  const std::streamoff size = f.tellg();
+  if (size <= 0) return {};
+  f.seekg(0);
+  std::vector<unsigned char> buf(static_cast<std::size_t>(size));
+  f.read(reinterpret_cast<char*>(buf.data()),
+         static_cast<std::streamsize>(buf.size()));
+  if (!f.good()) return {};
   return buf;
 }
 
@@ -1016,7 +1030,8 @@ void DetectionRecorder::maybe_emit_hourly_stats() {
 
 void DetectionRecorder::set_snapshot(const CameraConfig& cam) {
   absl::MutexLock lk(&mu_);
-  snapshot_info_[cam.ip] = {cam.snapshot_url, cam.user, cam.password};
+  snapshot_info_[cam.ip] = {cam.snapshot_url, cam.snapshot_file,
+                            cam.user, cam.password};
   db_->register_camera(cam.ip, cam.id, cam.mac);
   if (!cam.id.empty())  camera_ids_[cam.ip]  = cam.id;
   if (!cam.mac.empty()) camera_macs_[cam.ip] = cam.mac;
@@ -1120,7 +1135,8 @@ void DetectionRecorder::on_event(const OnvifEvent& ev) {
 
   if (det->started) {
     // 1. Coalesce / rate-limit checks then snapshot + config read (brief lock, no I/O).
-    std::string snap_url, snap_user, snap_pass, ubv_dir, cam_uuid, cam_mac;
+    std::string snap_url, snap_file, snap_user, snap_pass;
+    std::string ubv_dir, cam_uuid, cam_mac;
     uint64_t pre_ms;
     const object_detect::ObjectDetector* det_ptr;
     bool det_override;
@@ -1177,6 +1193,7 @@ void DetectionRecorder::on_event(const OnvifEvent& ev) {
       auto it = snapshot_info_.find(ev.camera_ip);
       if (it != snapshot_info_.end()) {
         snap_url  = it->second.url;
+        snap_file = it->second.file;
         snap_user = it->second.user;
         snap_pass = it->second.password;
       }
@@ -1236,7 +1253,32 @@ void DetectionRecorder::on_event(const OnvifEvent& ev) {
 
     // 3. Fetch snapshot if the backend needs it.
     std::vector<unsigned char> snapshot;
-    if (db_->needs_snapshot() && !snap_url.empty()) {
+    if (db_->needs_snapshot() && !snap_file.empty()) {
+      LOG(INFO) << '[' << ev.camera_ip << "] reading ffmpeg snapshot from "
+                << snap_file;
+      snapshot = read_snapshot_file(snap_file);
+      if (snapshot.empty()) {
+        bool should_log = false;
+        {
+          absl::MutexLock lk(&mu_);
+          const uint64_t now_ms = util::now_ms();
+          uint64_t& last_warn_ms = snapshot_missing_warn_ms_[ev.camera_ip];
+          if (last_warn_ms == 0 || now_ms - last_warn_ms >= 60000) {
+            last_warn_ms = now_ms;
+            should_log = true;
+          }
+        }
+        if (should_log) {
+          LOG(WARNING) << '[' << ev.camera_ip << "] ffmpeg snapshot missing or "
+                       << "empty at " << snap_file
+                       << " (thumbnail will be missing; suppressed for 60s)";
+        }
+      } else {
+        LOG(INFO) << '[' << ev.camera_ip << "] ffmpeg snapshot read: "
+                  << snapshot.size() << " bytes";
+        stats_snapshots_.fetch_add(1);
+      }
+    } else if (db_->needs_snapshot() && !snap_url.empty()) {
       LOG(INFO) << '[' << ev.camera_ip << "] fetching snapshot from "
                 << snap_url;
       snapshot = fetch_snapshot(snap_url, snap_user, snap_pass);
@@ -1249,62 +1291,56 @@ void DetectionRecorder::on_event(const OnvifEvent& ev) {
                   << snapshot.size() << " bytes";
         stats_snapshots_.fetch_add(1);
       }
-      // Crop snapshot.
-      //   default (no detector):  ONVIF bbox → crop; no bbox → full image
-      //   --detect:               ONVIF bbox → crop; no bbox → NanoDet-M → smart-crop
-      //   --detect_override:      NanoDet-M → smart-crop (ONVIF bbox ignored)
-      if (!snapshot.empty()) {
-        int img_w = 0, img_h = 0;
-        if (jpeg_read_dimensions(snapshot, &img_w, &img_h)) {
-          LOG(INFO) << '[' << ev.camera_ip << "] snapshot dimensions: "
-                    << img_w << "x" << img_h;
-          const jpeg_crop::BoundingBox* onvif_bbox =
-              (ev.bbox && !det_override) ? &*ev.bbox : nullptr;
-          std::optional<object_detect::Detection> det_result;
-          if (det_ptr && (!onvif_bbox || det_override))
-            det_result = det_ptr->detect(snapshot);
-          const jpeg_crop::BoundingBox* det_bbox =
-              det_result ? &det_result->bbox : nullptr;
-          if (onvif_bbox) {
-            LOG(INFO) << '[' << ev.camera_ip << "] using ONVIF bbox for crop";
-          } else if (det_result) {
-            LOG(INFO) << '[' << ev.camera_ip << "] NanoDet-M detected class_id="
-                      << det_result->class_id << " ("
-                      << object_detect::detection_type(det_result->class_id)
-                      << ")";
-          } else if (det_ptr) {
-            LOG(INFO) << '[' << ev.camera_ip
-                      << "] NanoDet-M returned no detection, using smart-crop";
-          }
-          // If this was a generic motion event (no ONVIF class) and NCNN
-          // identified a security-relevant object, use its class to set the
-          // detection type (person / vehicle / animal) in all tables.
-          // Per-camera type overrides (cam_override_type) take priority.
-          if (det->from_fallback && cam_override_type.empty() && det_result) {
-            const std::string inferred =
-                object_detect::detection_type(det_result->class_id);
-            obj_type = inferred;
-            sdt_json = smart_detect_types_json(inferred);
-          }
-          // Only crop when we have a basis: an ONVIF bbox, or a loaded
-          // detector (which may yield a result or fall back to smart-crop).
-          // Without either, store the full uncropped image.
-          if (onvif_bbox || det_ptr) {
-            const jpeg_crop::BoundingBox box =
-                jpeg_crop::select_crop_box(img_w, img_h, onvif_bbox, det_bbox);
-            auto cropped = jpeg_crop::crop(snapshot, box);
-            if (!cropped.empty())
-              snapshot = std::move(cropped);
-          }
-        } else {
-          LOG(WARNING) << '[' << ev.camera_ip << "] failed to read JPEG "
-                       << "dimensions from snapshot (" << snapshot.size()
-                       << " bytes) — storing uncropped";
-        }
-      }
-    } else if (db_->needs_snapshot() && snap_url.empty()) {
+    } else if (db_->needs_snapshot() && snap_url.empty() && snap_file.empty()) {
       LOG(INFO) << '[' << ev.camera_ip << "] no snapshot URL configured "
                 << "— thumbnail will be missing";
+    }
+
+    // Crop snapshot.
+    //   default (no detector):  ONVIF bbox -> crop; no bbox -> full image
+    //   --detect:               ONVIF bbox -> crop; no bbox -> NanoDet-M -> smart-crop
+    //   --detect_override:      NanoDet-M -> smart-crop (ONVIF bbox ignored)
+    if (!snapshot.empty()) {
+      int img_w = 0, img_h = 0;
+      if (jpeg_read_dimensions(snapshot, &img_w, &img_h)) {
+        LOG(INFO) << '[' << ev.camera_ip << "] snapshot dimensions: "
+                  << img_w << "x" << img_h;
+        const jpeg_crop::BoundingBox* onvif_bbox =
+            (ev.bbox && !det_override) ? &*ev.bbox : nullptr;
+        std::optional<object_detect::Detection> det_result;
+        if (det_ptr && (!onvif_bbox || det_override))
+          det_result = det_ptr->detect(snapshot);
+        const jpeg_crop::BoundingBox* det_bbox =
+            det_result ? &det_result->bbox : nullptr;
+        if (onvif_bbox) {
+          LOG(INFO) << '[' << ev.camera_ip << "] using ONVIF bbox for crop";
+        } else if (det_result) {
+          LOG(INFO) << '[' << ev.camera_ip << "] NanoDet-M detected class_id="
+                    << det_result->class_id << " ("
+                    << object_detect::detection_type(det_result->class_id)
+                    << ")";
+        } else if (det_ptr) {
+          LOG(INFO) << '[' << ev.camera_ip
+                    << "] NanoDet-M returned no detection, using smart-crop";
+        }
+        if (det->from_fallback && cam_override_type.empty() && det_result) {
+          const std::string inferred =
+              object_detect::detection_type(det_result->class_id);
+          obj_type = inferred;
+          sdt_json = smart_detect_types_json(inferred);
+        }
+        if (onvif_bbox || det_ptr) {
+          const jpeg_crop::BoundingBox box =
+              jpeg_crop::select_crop_box(img_w, img_h, onvif_bbox, det_bbox);
+          auto cropped = jpeg_crop::crop(snapshot, box);
+          if (!cropped.empty())
+            snapshot = std::move(cropped);
+        }
+      } else {
+        LOG(WARNING) << '[' << ev.camera_ip << "] failed to read JPEG "
+                     << "dimensions from snapshot (" << snapshot.size()
+                     << " bytes) -- storing uncropped";
+      }
     }
 
     // 3b. Forward the cropped JPEG to MSR when configured.  MSR persists it as

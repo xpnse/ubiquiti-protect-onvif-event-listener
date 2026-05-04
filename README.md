@@ -52,8 +52,11 @@ event. Service logs land in journald (`journalctl -u onvif-recorder`).
 
 **What happens on first start:**
 
-1. The Protect user ID is **auto-discovered** from the unifi-core database
-   and cached to `/var/lib/onvif-recorder/protect-user-id`.
+1. The Protect user ID is **auto-discovered** from the unifi-core database by
+   validating the cached value first, then trying the first and last
+   `user_settings.user_id` rows where `notification_settings='custom'`
+   against the local Protect `/api/automations` endpoint, and caching the
+   first value that returns HTTP 200 to `/var/lib/onvif-recorder/protect-user-id`.
 2. The Protect UI is **live-patched** so third-party cameras appear in the
    alarm creation picker.
 3. nginx is patched to expose the admin UI at `https://<device>/onvif/admin/`.
@@ -89,8 +92,8 @@ apt-get purge  onvif-recorder          # also removes /etc/onvif-recorder and st
 ### Legacy install (deprecated)
 
 Prior releases shipped as a raw binary at `/root/onvif_recorder`. The `.deb`
-postinst migrates an existing manual install automatically on first upgrade —
-no action required.
+package leaves an existing manual `/etc/systemd/system/onvif-recorder.service`
+untouched and does not migrate or remove `/root` files automatically.
 
 ---
 
@@ -102,10 +105,22 @@ UI: open `https://<router-ip>/onvif/admin/` while logged in to UniFi OS.
 Save & restart applies the change live.
 
 The form covers detection, rate limiting, first-party cameras (tickbox list),
-RTSP audio, and verbose logging.  Anything not set in the UI falls back to
+ffmpeg snapshots, RTSP audio, and verbose logging.  Anything not set in the UI falls back to
 the command-line flag.  See [`FLAGS.md`](FLAGS.md) for the full reference and
 the more advanced flags that aren't in the UI (database paths, change log,
 rollback, etc.).
+
+### FFmpeg snapshots
+
+Some third-party cameras do not expose a usable ONVIF/HTTP snapshot endpoint.
+Set `--ffmpeg_snapshot_cameras=all` or a comma-separated list of camera IPs,
+IDs, or MACs to force those cameras to use ffmpeg snapshots. On startup the
+recorder installs `/root/ffmpeg/ffmpeg` if missing, starts one ffmpeg process
+per selected camera, and writes a low-latency JPEG snapshot once per second to
+`/var/lib/onvif-recorder/ffmpeg-snapshots`.
+
+If Protect does not store a usable RTSP URL for the camera, pass
+`--ffmpeg_snapshot_rtsp=192.168.1.50=rtsp://user:pass@192.168.1.50:554/stream1`.
 
 ### Example: enable verbose logging only
 

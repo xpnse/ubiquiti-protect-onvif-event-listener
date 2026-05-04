@@ -55,6 +55,7 @@
 #include "camera_change_log.hpp"
 #include "detection_recorder.hpp"
 #include "event_recorder.hpp"
+#include "ffmpeg_snapshot.hpp"
 #include "log_ring.hpp"
 #include "admin_server.hpp"
 #include "log_server.hpp"
@@ -146,8 +147,10 @@ ABSL_FLAG(bool, backfill_apply, true,
     "(no MSR uploads, no DB writes).  Default true.");
 ABSL_FLAG(std::string, protect_user_id, "",
     "X-UserId header value for Protect API auth bypass from localhost. "
-    "Obtain with: psql -h /run/postgresql -p 5432 -d unifi-core "
-    "-c \"SELECT id FROM users LIMIT 1\"");
+    "When empty, the recorder validates the cached value, then tries the "
+    "first and last custom-notification user_settings.user_id values from "
+    "unifi-core against GET /api/automations and caches the first one that "
+    "returns HTTP 200.");
 ABSL_FLAG(std::string, default_object_type, "person",
     "Object type reported for generic motion events (CellMotionDetector, "
     "VideoSource/MotionAlarm) when the camera does not identify a type. "
@@ -162,6 +165,19 @@ ABSL_FLAG(std::string, rtsp_audio, "",
     "cameras that have audio capability (hasAudio=true). "
     "Values: 'enable' sets enableRtspAudio=true, 'disable' sets it to false. "
     "Empty (default) leaves the database unchanged.");
+ABSL_FLAG(std::string, ffmpeg_snapshot_cameras, "",
+    "Force snapshots for selected third-party cameras through ffmpeg instead "
+    "of the ONVIF/HTTP snapshot URL. Use 'all' or a comma-separated list of "
+    "camera IPs, IDs, or MAC addresses.");
+ABSL_FLAG(std::string, ffmpeg_snapshot_rtsp, "",
+    "Explicit RTSP URL overrides for ffmpeg snapshots as comma-separated "
+    "camera=rtsp://... pairs. The camera key may be IP, ID, or MAC. If not "
+    "set, the recorder uses thirdPartyCameraInfo.rtspUrl/streamUrl when "
+    "present, otherwise rtsp://user:password@host:554.");
+ABSL_FLAG(std::string, ffmpeg_snapshot_dir,
+    "/var/lib/onvif-recorder/ffmpeg-snapshots",
+    "Directory where ffmpeg writes one low-latency JPEG snapshot per camera, "
+    "updated once per second.");
 ABSL_FLAG(int32_t, coalesce_window_sec, 30,
     "Merge consecutive detections from the same camera into one event if the "
     "new detection starts within this many seconds of the previous one ending. "
@@ -241,6 +257,54 @@ static std::vector<std::string> parse_csv(const std::string& s) {
     pos = comma + 1;
   }
   return result;
+}
+
+static std::string trim(std::string s) {
+  while (!s.empty() && s.front() == ' ') s.erase(s.begin());
+  while (!s.empty() && s.back() == ' ') s.pop_back();
+  return s;
+}
+
+static std::map<std::string, std::string> parse_camera_pairs(
+    const std::string& s) {
+  std::map<std::string, std::string> result;
+  size_t pos = 0;
+  while (pos < s.size()) {
+    size_t comma = s.find(',', pos);
+    if (comma == std::string::npos) comma = s.size();
+    const std::string pair = trim(s.substr(pos, comma - pos));
+    const size_t eq = pair.find('=');
+    if (eq != std::string::npos && eq > 0 && eq + 1 < pair.size())
+      result[trim(pair.substr(0, eq))] = trim(pair.substr(eq + 1));
+    pos = comma + 1;
+  }
+  return result;
+}
+
+static bool camera_matches_token(const onvif::CameraConfig& cam,
+                                 const std::string& token) {
+  if (token == "all") return true;
+  if (token == cam.ip || token == cam.id || token == cam.mac) return true;
+  const size_t colon = cam.ip.find(':');
+  if (colon != std::string::npos && token == cam.ip.substr(0, colon))
+    return true;
+  return false;
+}
+
+static bool should_use_ffmpeg_snapshot(
+    const onvif::CameraConfig& cam,
+    const std::vector<std::string>& selectors) {
+  for (const auto& selector : selectors)
+    if (camera_matches_token(cam, selector)) return true;
+  return false;
+}
+
+static std::string camera_override_value(
+    const onvif::CameraConfig& cam,
+    const std::map<std::string, std::string>& overrides) {
+  for (const auto& kv : overrides)
+    if (camera_matches_token(cam, kv.first)) return kv.second;
+  return {};
 }
 
 // ============================================================
@@ -390,6 +454,10 @@ int main(int argc, char* argv[]) {
   LOG(INFO) << "Raw log     : " << (raw_log.empty() ? "(disabled)" : raw_log);
   LOG(INFO) << "Change log  : " << (change_log.empty() ? "(disabled)" : change_log);
   LOG(INFO) << "UBV dir     : " << (thumbs_dir.empty() ? "(disabled)" : thumbs_dir);
+  LOG(INFO) << "FFmpeg snaps: "
+            << (absl::GetFlag(FLAGS_ffmpeg_snapshot_cameras).empty()
+                    ? "(disabled)"
+                    : absl::GetFlag(FLAGS_ffmpeg_snapshot_cameras));
 
   // Camera DB config (shared by all camera-config functions).
   unifi::DbConfig cam_db;
@@ -658,6 +726,44 @@ int main(int argc, char* argv[]) {
     return 1;
   }
   auto cameras = std::move(*cams_or);
+
+  const auto ffmpeg_snapshot_selectors =
+      parse_csv(absl::GetFlag(FLAGS_ffmpeg_snapshot_cameras));
+  const auto ffmpeg_rtsp_overrides =
+      parse_camera_pairs(absl::GetFlag(FLAGS_ffmpeg_snapshot_rtsp));
+  std::unique_ptr<onvif::FfmpegSnapshotManager> ffmpeg_snapshots;
+  if (!ffmpeg_snapshot_selectors.empty()) {
+    auto s = onvif::FfmpegSnapshotManager::EnsureInstalled();
+    if (!s.ok()) {
+      LOG(ERROR) << "Fatal: [ffmpeg] " << s.message();
+      onvif::global_cleanup();
+      return 1;
+    }
+    ffmpeg_snapshots = std::make_unique<onvif::FfmpegSnapshotManager>(
+        absl::GetFlag(FLAGS_ffmpeg_snapshot_dir));
+  }
+
+  auto configure_ffmpeg_snapshot = [&](onvif::CameraConfig* cam) {
+    if (!ffmpeg_snapshots ||
+        !should_use_ffmpeg_snapshot(*cam, ffmpeg_snapshot_selectors)) {
+      return;
+    }
+    const std::string override_url =
+        camera_override_value(*cam, ffmpeg_rtsp_overrides);
+    if (!override_url.empty()) cam->rtsp_url = override_url;
+    cam->force_ffmpeg_snapshot = true;
+    cam->snapshot_file = ffmpeg_snapshots->snapshot_path(*cam);
+    if (auto s = ffmpeg_snapshots->start(*cam); !s.ok()) {
+      LOG(WARNING) << "[ffmpeg] " << cam->ip << ": " << s.message();
+      cam->force_ffmpeg_snapshot = false;
+      cam->snapshot_file.clear();
+    } else {
+      cam->snapshot_url.clear();
+    }
+  };
+
+  for (auto& cam : cameras)
+    configure_ffmpeg_snapshot(&cam);
 
   if (auto s = unifi::enable_smart_detect(cameras, cam_db, cam_log); !s.ok()) {
     LOG(ERROR) << "Fatal: " << s.message();
@@ -954,6 +1060,7 @@ int main(int argc, char* argv[]) {
                      << s.message();
       for (auto cam : fresh) {
         cam.max_consecutive_failures = 3;
+        configure_ffmpeg_snapshot(&cam);
         known_ids.insert(cam.id);
         det_rec.set_snapshot(cam);
         listener.add_camera_live(cam);

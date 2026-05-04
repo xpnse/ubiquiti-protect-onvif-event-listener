@@ -90,7 +90,7 @@ unlock door, light, PTZ preset) configured in **Protect → Alarms**.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--protect_url` | `http://localhost:7080` | Base URL for the local Protect API. Only change this if running off-device. |
-| `--protect_user_id` | _(auto-discovered)_ | Protect user ID for API auth. Auto-discovered from the unifi-core DB and cached to `/var/lib/onvif-recorder/protect-user-id`. Pass explicitly to override. |
+| `--protect_user_id` | _(auto-discovered)_ | Protect user ID for API auth. The recorder validates the cached value first, then tries the first and last `user_settings.user_id` rows where `notification_settings='custom'` in `unifi-core`, calling `GET /api/automations` with `X-Source: unifi-os` and `X-UserId` until one returns HTTP 200, and caches that value at `/var/lib/onvif-recorder/protect-user-id`. Pass explicitly to override. |
 | `--patch_alarm_picker` | `true` | Live-patch the Protect UI so third-party cameras appear in the alarm creation picker. |
 
 ---
@@ -215,6 +215,9 @@ ExecStart=/usr/bin/onvif-recorder \
 | `--db_host` | _(empty = Unix socket)_ | Override PostgreSQL host for camera config loading. |
 | `--ubv_dir` | _(auto-detected)_ | Directory for per-camera UBV thumbnail files. Auto-detected on Dream Routers (`/srv/unifi-protect/video`). |
 | `--rtsp_audio` | _(disabled)_ | Set RTSP audio in the Protect database: `enable` or `disable`. |
+| `--ffmpeg_snapshot_cameras` | _(disabled)_ | Force selected third-party cameras to use ffmpeg-generated JPEG snapshots. Use `all`, or comma-separated camera IPs, IDs, or MACs. |
+| `--ffmpeg_snapshot_rtsp` | _(disabled)_ | Optional comma-separated RTSP overrides, e.g. `192.168.1.50=rtsp://user:pass@192.168.1.50:554/stream1`. |
+| `--ffmpeg_snapshot_dir` | `/var/lib/onvif-recorder/ffmpeg-snapshots` | Directory where ffmpeg writes one JPEG per selected camera, updated once per second. |
 | `--pre_buffer_sec` | `2` | Seconds before the first detection to mark as clip start. |
 | `--post_buffer_sec` | `2` | Seconds after the last detection to mark as clip end. |
 | `--coalesce_window_sec` | `30` | Merge consecutive detections within this window into one event. `0` to disable. |
